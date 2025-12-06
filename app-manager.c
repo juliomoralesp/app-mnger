@@ -11,14 +11,36 @@
 #define MAX_APP_NAME_LEN 256
 #define MAX_CMD_LEN 1024
 #define NUM_COLUMNS 5
-#define UI_HEADER_FOOTER_ROWS 10
+#define UI_HEADER_FOOTER_ROWS 15
 #define CONFIG_FILE "app_manager.conf"
+
+/* ANSI color helpers */
+#define TERM_RESET "\033[0m"
+#define CURSOR_HIDE "\033[?25l"
+#define CURSOR_SHOW "\033[?25h"
+#define ALT_SCREEN_ON "\033[?1049h"
+#define ALT_SCREEN_OFF "\033[?1049l"
+
+#define COLOR_NORMAL "\033[97;44m"     /* bright white on blue */
+
+/* Color/format sequences */
+#define COLOR_HEADER "\033[44;1m"      /* blue background, bold */
+#define COLOR_HIGHLIGHT "\033[30;48;5;226m" /* black text on yellow-ish bg (xterm 256) */
+#define COLOR_SELECTED "\033[97;48;5;24m"  /* bright white on dark blue */
+#define COLOR_SELECTED_HIGHLIGHT "\033[30;48;5;208m" /* black on orange */
+
 
 struct termios orig_termios;
 
 typedef struct {
     char* master_apps;
     char* displayed_apps;
+// ... (omitting struct members for brevity in replacement, but I must match the target content exactly or use context carefully) 
+// Actually I can just replace the defines and the specific function parts.
+// I will split this into two replacements if needed or just target the define area first then function.
+// The tool says "Use this tool ONLY when you are making a SINGLE CONTIGUOUS block of edits".
+// I will use multi_replace.
+
     char* updatable_apps;
     int* selected_apps;
     int master_app_count;
@@ -44,7 +66,9 @@ typedef struct {
 } KeyBindings;
 
 void disable_raw_mode() {
-    printf("\033[0m"); // Reset terminal colors
+    /* Restore screen, show cursor and reset colors before restoring terminal
+       attributes so the visible terminal state is restored cleanly. */
+    printf(CURSOR_SHOW ALT_SCREEN_OFF TERM_RESET);
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
 }
 
@@ -61,7 +85,11 @@ void enable_raw_mode() {
     raw.c_cc[VTIME] = 1;
 
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+    /* Switch to alternate screen and hide cursor for a cleaner TUI */
+    printf(ALT_SCREEN_ON CURSOR_HIDE);
 }
+
+
 
 void get_terminal_size(int* rows, int* cols) {
     struct winsize ws;
@@ -74,17 +102,42 @@ void get_terminal_size(int* rows, int* cols) {
     }
 }
 
-int execute_command(const char* command, char* output, size_t output_size) {
+char* execute_command(const char* command) {
     FILE* fp = popen(command, "r");
     if (fp == NULL) {
         perror("popen failed");
-        return -1;
+        return NULL;
     }
 
-    size_t bytes_read = fread(output, 1, output_size - 1, fp);
-    output[bytes_read] = '\0';
+    size_t size = 1024;
+    size_t len = 0;
+    char* output = malloc(size);
+    if (!output) {
+        perror("malloc failed");
+        pclose(fp);
+        return NULL;
+    }
 
-    return pclose(fp);
+    char buffer[1024];
+    while (fgets(buffer, sizeof(buffer), fp) != NULL) {
+        size_t chunk_len = strlen(buffer);
+        if (len + chunk_len >= size) {
+            size *= 2;
+            char* new_output = realloc(output, size);
+            if (!new_output) {
+                perror("realloc failed");
+                free(output);
+                pclose(fp);
+                return NULL;
+            }
+            output = new_output;
+        }
+        strcpy(output + len, buffer);
+        len += chunk_len;
+    }
+
+    pclose(fp);
+    return output;
 }
 
 int compare_strings(const void* a, const void* b) {
@@ -92,10 +145,9 @@ int compare_strings(const void* a, const void* b) {
 }
 
 int get_apps(const char* command, char** apps, int* count) {
-    char output[32768];
-    int status = execute_command(command, output, sizeof(output));
+    char* output = execute_command(command);
 
-    if (status == -1) {
+    if (output == NULL) {
         return 0;
     }
 
@@ -108,19 +160,38 @@ int get_apps(const char* command, char** apps, int* count) {
             if (slash_pos != NULL) {
                 *slash_pos = '\0';
             }
-            strcpy((*apps) + (app_count * MAX_APP_NAME_LEN), app_name);
+            // Ensure we don't overflow the app name buffer
+            strncpy((*apps) + (app_count * MAX_APP_NAME_LEN), app_name, MAX_APP_NAME_LEN - 1);
+            (*apps)[(app_count * MAX_APP_NAME_LEN) + MAX_APP_NAME_LEN - 1] = '\0';
             app_count++;
         }
         line = strtok(NULL, "\n");
     }
+    
+    free(output);
     *count = app_count;
     return *count;
 }
 
+void print_horizontal_line(int width) {
+    for (int i = 0; i < width; i++) {
+        printf("\u2500");
+    }
+    printf("\r\n");
+}
+
 void display_apps(AppData* app_data, int page, int cursor_pos, int terminal_cols, int apps_per_page) {
-    // Clear screen and move cursor to top-left
-    printf("\033[2J\033[H\033[44m");
-    printf("--- Installed Applications (Page %d) ---\r\n", page + 1);
+    // Clear screen and move cursor to top-left (set color FIRST)
+    // Use COLOR_NORMAL to ensure everything is blue bg / white fg
+    printf("%s\033[2J\033[H", COLOR_NORMAL);
+    
+    int total_pages = (app_data->displayed_app_count + apps_per_page - 1) / apps_per_page;
+    if (total_pages == 0) total_pages = 1;
+
+    // Header
+    print_horizontal_line(terminal_cols);
+    printf(" Installed Applications (Page %d of %d) | Updatable: %d\r\n", page + 1, total_pages, app_data->updatable_app_count);
+    print_horizontal_line(terminal_cols);
 
     int start = page * apps_per_page;
     int end = start + apps_per_page;
@@ -129,7 +200,7 @@ void display_apps(AppData* app_data, int page, int cursor_pos, int terminal_cols
     }
 
     int column_width = terminal_cols / NUM_COLUMNS;
-    int name_width = column_width - 9;
+    int name_width = column_width - 9; // Adjust for cursor/check/padding
 
     for (int i = start; i < end; i++) {
         char check = app_data->selected_apps[i] ? 'x' : ' ';
@@ -139,12 +210,25 @@ void display_apps(AppData* app_data, int page, int cursor_pos, int terminal_cols
         char* is_upgradable = bsearch(app_name, app_data->updatable_apps, app_data->updatable_app_count, MAX_APP_NAME_LEN, compare_strings);
         char upgradable_marker = is_upgradable ? '*' : ' ';
 
+        const char* color_start = "";
+        const char* color_end = COLOR_NORMAL;
+        if (i == cursor_pos && app_data->selected_apps[i]) {
+            color_start = COLOR_SELECTED_HIGHLIGHT;
+        } else if (i == cursor_pos) {
+            color_start = COLOR_HIGHLIGHT;
+        } else if (app_data->selected_apps[i]) {
+            color_start = COLOR_SELECTED;
+        }
+
+        printf("%s", color_start);
         printf("%c [%c] %c %-*.*s", cursor, check, upgradable_marker, name_width, name_width, app_name);
+        printf("%s", color_end);
 
         if ((i - start + 1) % NUM_COLUMNS == 0) {
             printf("\r\n");
         } else {
-            printf("|");
+            // Solid vertical separator
+            printf("\u2502");
         }
     }
 
@@ -152,14 +236,15 @@ void display_apps(AppData* app_data, int page, int cursor_pos, int terminal_cols
         printf("\r\n");
     }
 
-    printf("--------------------------------------------------------------------------------\r\n");
+    print_horizontal_line(terminal_cols);
     if (app_data->search_term[0] != '\0') {
-        printf("Search: %s\r\n", app_data->search_term);
+         printf("Search: %s\r\n", app_data->search_term);
+         print_horizontal_line(terminal_cols);
     }
     if (cursor_pos >= 0 && cursor_pos < app_data->displayed_app_count) {
-        printf("Full name: %s\r\n", app_data->displayed_apps + (cursor_pos * MAX_APP_NAME_LEN));
+         printf("Full name: %s\r\n", app_data->displayed_apps + (cursor_pos * MAX_APP_NAME_LEN));
+         print_horizontal_line(terminal_cols);
     }
-    printf("--------------------------------------------------------------------------------\r\n");
 }
 
 void manage_apps_batch(const char* action, char* app_names[], int num_apps) {
@@ -215,7 +300,7 @@ void load_key_bindings(KeyBindings* keys) {
     // Default values
     keys->quit = 'q';
     keys->down = 'j';
-    keys->up = 'm';
+        keys->up = 'k';
     keys->left = 'h';
     keys->right = 'l';
     keys->next_page = 'n';
@@ -283,18 +368,28 @@ void init_data(AppData* app_data) {
     }
 }
 
-void handle_input(char c, AppData* app_data, KeyBindings* keys, int* cursor_pos, int* current_page, int* only_updatable, int* needs_redraw, int apps_per_page) {
+void handle_input(char c, AppData* app_data, KeyBindings* keys, int* cursor_pos, int* current_page, int* only_updatable, int* needs_redraw, int* filter_dirty, int apps_per_page) {
     *needs_redraw = 1;
 
-    if (c == '\x1b') { // Arrow keys
-        char seq[2];
-        if (read(STDIN_FILENO, &seq[0], 1) != 1) return;
-        if (read(STDIN_FILENO, &seq[1], 1) != 1) return;
-        if (seq[0] == '[') {
-            if (seq[1] == 'A') c = keys->up;
-            if (seq[1] == 'B') c = keys->down;
-            if (seq[1] == 'C') c = keys->right;
-            if (seq[1] == 'D') c = keys->left;
+    if (c == '\x1b') { // Escape sequence
+        char seq[3];
+        if (read(STDIN_FILENO, &seq[0], 1) == 1) {
+            if (read(STDIN_FILENO, &seq[1], 1) == 1) {
+                if (seq[0] == '[') {
+                    if (seq[1] == 'A') c = keys->up;
+                    else if (seq[1] == 'B') c = keys->down;
+                    else if (seq[1] == 'C') c = keys->right;
+                    else if (seq[1] == 'D') c = keys->left;
+                    else if (seq[1] >= '0' && seq[1] <= '9') {
+                        if (read(STDIN_FILENO, &seq[2], 1) == 1) {
+                            if (seq[2] == '~') {
+                                if (seq[1] == '5') c = keys->prev_page; // Page Up
+                                if (seq[1] == '6') c = keys->next_page; // Page Down
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -325,6 +420,7 @@ void handle_input(char c, AppData* app_data, KeyBindings* keys, int* cursor_pos,
         *cursor_pos = 0;
         *current_page = 0;
         memset(app_data->selected_apps, 0, app_data->master_app_count * sizeof(int));
+        *filter_dirty = 1;
     } else if (c == keys->select_all_updatable) {
         for (int i = 0; i < app_data->displayed_app_count; i++) {
             char* app_name = app_data->displayed_apps + (i * MAX_APP_NAME_LEN);
@@ -346,6 +442,7 @@ void handle_input(char c, AppData* app_data, KeyBindings* keys, int* cursor_pos,
         *cursor_pos = 0;
         *current_page = 0;
         memset(app_data->selected_apps, 0, app_data->master_app_count * sizeof(int));
+        *filter_dirty = 1;
     } else if (c == keys->remove || c == keys->update) {
         const char* action = (c == keys->remove) ? "remove" : "install";
         const char* action_desc = (c == keys->remove) ? "remove" : "update";
@@ -377,6 +474,7 @@ void handle_input(char c, AppData* app_data, KeyBindings* keys, int* cursor_pos,
                 manage_apps_batch(action, selected_app_names, selected_count);
                 free(selected_app_names);
                 init_data(app_data); // Reload data
+                *filter_dirty = 1; // Data changed
             }
             enable_raw_mode();
         }
@@ -392,6 +490,7 @@ int main() {
     int current_page = 0;
     int only_updatable = 0;
     int needs_redraw = 1;
+    int filter_dirty = 1;
     int terminal_rows, terminal_cols;
     int apps_per_page;
 
@@ -403,17 +502,11 @@ int main() {
         return 1;
     }
 
-    printf("%d applications loaded (%d updatable). Press any key to continue.\n", app_data.master_app_count, app_data.updatable_app_count);
-    getchar();
-
     enable_raw_mode();
 
     while (1) {
-        if (needs_redraw) {
-            get_terminal_size(&terminal_rows, &terminal_cols);
-            apps_per_page = (terminal_rows - UI_HEADER_FOOTER_ROWS) * NUM_COLUMNS;
-            
-            if (only_updatable) {
+        if (filter_dirty) {
+             if (only_updatable) {
                 memcpy(app_data.displayed_apps, app_data.updatable_apps, app_data.updatable_app_count * MAX_APP_NAME_LEN);
                 app_data.displayed_app_count = app_data.updatable_app_count;
             } else if (app_data.search_term[0] != '\0') {
@@ -433,10 +526,17 @@ int main() {
                 memcpy(app_data.displayed_apps, app_data.master_apps, app_data.master_app_count * MAX_APP_NAME_LEN);
                 app_data.displayed_app_count = app_data.master_app_count;
             }
+            filter_dirty = 0;
+            needs_redraw = 1;
+        }
 
+        if (needs_redraw) {
+            get_terminal_size(&terminal_rows, &terminal_cols);
+            apps_per_page = (terminal_rows - UI_HEADER_FOOTER_ROWS) * NUM_COLUMNS;
+            
             display_apps(&app_data, current_page, cursor_pos, terminal_cols, apps_per_page);
             
-            printf("\r\nMenu:\r\n");
+            printf("Menu:\r\n");
             printf("  - Arrows or '%c'/'%c'/'%c'/'%c' to move.\r\n", keys.up, keys.down, keys.left, keys.right);
             printf("  - '%c' to select/deselect, '%c' to search.\r\n", keys.select, keys.search);
             printf("  - '%c'/'%c' for next/previous page.\r\n", keys.next_page, keys.prev_page);
@@ -451,7 +551,7 @@ int main() {
         char c = '\0';
         if (read(STDIN_FILENO, &c, 1) != 1) continue;
         
-        handle_input(c, &app_data, &keys, &cursor_pos, &current_page, &only_updatable, &needs_redraw, apps_per_page);
+        handle_input(c, &app_data, &keys, &cursor_pos, &current_page, &only_updatable, &needs_redraw, &filter_dirty, apps_per_page);
 
         if (cursor_pos >= (current_page + 1) * apps_per_page) {
             if((current_page + 1) * apps_per_page < app_data.displayed_app_count) {
